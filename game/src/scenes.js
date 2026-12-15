@@ -109,6 +109,13 @@ function mutate(rng, item, level, levelIndex) {
   let pool = levelIndex < 2 ? LOUD.concat(SUBTLE) : SUBTLE.concat(SUBTLE, LOUD);
   if (NO_FLIP.has(item.kind)) pool = pool.filter((m) => m !== 'flip');
   if (NO_RECOLOR.has(item.kind)) pool = pool.filter((m) => m !== 'recolor');
+  // A variant toggle that swaps between two identical colours is invisible:
+  // the sign dot and stall awning alternate accent with #f4f1de, and the
+  // snowman scarf alternates accent with the item colour.
+  const variantInvisible =
+    ((item.kind === 'sign' || item.kind === 'stall') && item.accent === '#f4f1de') ||
+    (item.kind === 'snowman' && item.accent === item.color);
+  if (variantInvisible) pool = pool.filter((m) => m !== 'variant');
   const kind = pick(rng, pool);
   const copy = { ...item };
   let cx = item.x, cy = item.y;
@@ -117,8 +124,11 @@ function mutate(rng, item, level, levelIndex) {
   else if (kind === 'flip') copy.flip = !item.flip;
   else if (kind === 'variant') copy.variant = item.variant ? 0 : 1;
   else if (kind === 'shift') {
-    const dx = (rng() < 0.5 ? -1 : 1) * range(rng, 18, 30);
-    copy.x = Math.min(PANEL_W - 40, Math.max(40, item.x + dx));
+    // Shift toward whichever side has room, so the panel edge clamp can
+    // never eat the displacement (items sit at x in [46, PANEL_W-46]).
+    let dx = (rng() < 0.5 ? -1 : 1) * range(rng, 18, 30);
+    if (item.x + dx < 40 || item.x + dx > PANEL_W - 40) dx = -dx;
+    copy.x = item.x + dx;
     cx = (item.x + copy.x) / 2;
   } else { // recolor: a clearly different palette colour, never its twin
     const others = level.palette.filter((c) => c !== item.color);
@@ -135,10 +145,16 @@ export function buildLevel(levelIndex, seed) {
   const items = placeItems(rng, level);
   const candidates = shuffle(rng, items.map((_, i) => i));
   const chosen = [];
-  for (const i of candidates) {
+  // Prefer widely spaced sites, but relax the spacing rather than plant
+  // fewer differences than the level promises.
+  for (const spacing of [92, 76, 60, 44, 0]) {
+    for (const i of candidates) {
+      if (chosen.length >= level.differences) break;
+      if (chosen.includes(i)) continue;
+      const it = items[i];
+      if (chosen.every((j) => Math.hypot(items[j].x - it.x, items[j].y - it.y) > spacing)) chosen.push(i);
+    }
     if (chosen.length >= level.differences) break;
-    const it = items[i];
-    if (chosen.every((j) => Math.hypot(items[j].x - it.x, items[j].y - it.y) > 92)) chosen.push(i);
   }
   const mutated = items.map((it) => ({ ...it }));
   const differences = [];

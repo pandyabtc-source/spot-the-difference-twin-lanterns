@@ -62,7 +62,17 @@ function say(text) {
   statusEl.textContent = text;
 }
 
-function loadLevel(index, keepScore = true) {
+function loadLevel(index, keepScore = true, rollback = false) {
+  // Restarting or retrying a scene replays the same seed, so roll the run
+  // totals back to the snapshot taken when the scene began — otherwise
+  // find, restart, find again would farm score without limit.
+  if (rollback && game.levelStart) {
+    game.score = game.levelStart.score;
+    game.misclicks = game.levelStart.misclicks;
+    game.hintsUsed = game.levelStart.hintsUsed;
+    game.bestCombo = game.levelStart.bestCombo;
+    game.totalTime = game.levelStart.totalTime;
+  }
   game.levelIndex = index;
   game.scene = buildLevel(index, seed);
   game.timeLeft = game.scene.level.seconds;
@@ -80,6 +90,13 @@ function loadLevel(index, keepScore = true) {
     game.bestCombo = 0;
     game.totalTime = 0;
   }
+  game.levelStart = {
+    score: game.score,
+    misclicks: game.misclicks,
+    hintsUsed: game.hintsUsed,
+    bestCombo: game.bestCombo,
+    totalTime: game.totalTime,
+  };
 }
 
 function startRun() {
@@ -109,12 +126,12 @@ const PRAISE = ['Found it!', 'Sharp eyes!', 'There it is!', 'Got one!', 'Keen sp
 function markAt(side, px, py) {
   if (game.state !== 'playing') return;
   const origin = side === 0 ? LEFT : RIGHT;
-  const hit = game.scene.differences.find(
-    (d) => !d.found && Math.hypot(d.x - px, d.y - py) <= d.r + 6,
-  );
-  const already = game.scene.differences.find(
-    (d) => d.found && Math.hypot(d.x - px, d.y - py) <= d.r + 6,
-  );
+  // Nearest ring wins: big objects have wide hit radii that can overlap.
+  const nearest = (found) => game.scene.differences
+    .filter((d) => d.found === found && Math.hypot(d.x - px, d.y - py) <= d.r + 6)
+    .sort((a, b) => Math.hypot(a.x - px, a.y - py) - Math.hypot(b.x - px, b.y - py))[0];
+  const hit = nearest(false);
+  const already = nearest(true);
   if (already && !hit) { say('That one is already ringed.'); return; }
   if (hit) {
     hit.found = true;
@@ -490,6 +507,22 @@ function toGame(ev) {
   return { x: (ev.clientX - rect.left - ox) / scale, y: (ev.clientY - rect.top - oy) / scale };
 }
 
+function setPaused(paused) {
+  // Freeze the hint lantern's remaining glow while paused instead of
+  // letting its wall-clock deadline expire behind the pause card.
+  const now = performance.now();
+  if (paused && game.state === 'playing') {
+    if (game.hint) game.hint.leftMs = Math.max(0, game.hint.until - now);
+    game.state = 'paused';
+  } else if (!paused && game.state === 'paused') {
+    if (game.hint && game.hint.leftMs != null) {
+      game.hint.until = now + game.hint.leftMs;
+      game.hint.leftMs = null;
+    }
+    game.state = 'playing';
+  }
+}
+
 function primaryAction() {
   if (game.state === 'title' || game.state === 'won') startRun();
   else if (game.state === 'cleared') {
@@ -497,10 +530,10 @@ function primaryAction() {
     game.state = 'playing';
     say(`${game.scene.level.name}: find ${game.scene.differences.length} differences.`);
   } else if (game.state === 'lost') {
-    loadLevel(game.levelIndex);
+    loadLevel(game.levelIndex, true, true);
     game.state = 'playing';
     say(`${game.scene.level.name} again — ${game.scene.differences.length} differences.`);
-  } else if (game.state === 'paused') game.state = 'playing';
+  } else if (game.state === 'paused') setPaused(false);
 }
 
 canvas.addEventListener('pointerdown', (ev) => {
@@ -513,8 +546,8 @@ canvas.addEventListener('pointerdown', (ev) => {
   for (const b of BUTTONS) {
     if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) {
       if (b.id === 'hint') useHint();
-      else if (b.id === 'pause') game.state = 'paused';
-      else if (b.id === 'restart') { loadLevel(game.levelIndex); say('Scene restarted.'); }
+      else if (b.id === 'pause') setPaused(true);
+      else if (b.id === 'restart') { loadLevel(game.levelIndex, true, true); say('Scene restarted.'); }
       else if (b.id === 'mute') say(toggleMute() ? 'Sound off.' : 'Sound on.');
       return;
     }
@@ -543,10 +576,10 @@ window.addEventListener('keydown', (ev) => {
   if (key === 'h') useHint();
   else if (key === 'm') say(toggleMute() ? 'Sound off.' : 'Sound on.');
   else if (key === 'p') {
-    if (game.state === 'playing') game.state = 'paused';
-    else if (game.state === 'paused') game.state = 'playing';
+    if (game.state === 'playing') setPaused(true);
+    else if (game.state === 'paused') setPaused(false);
   } else if (key === 'r' && (game.state === 'playing' || game.state === 'lost')) {
-    loadLevel(game.levelIndex);
+    loadLevel(game.levelIndex, true, true);
     game.state = 'playing';
     say('Scene restarted.');
   } else if (key === 'tab') {
