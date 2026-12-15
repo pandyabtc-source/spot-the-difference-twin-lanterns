@@ -1,38 +1,27 @@
-// Twin Lanterns hand-in program (Node 22, standard library only).
+// Twin Lanterns — entry point.
 //
-// Copies this repository's game/ (the static, offline spot-the-difference
-// game) and screenshots/ into /output, then writes /output/dossier.json with
-// the vendored make.fun library, exactly as the kit requires. Outside the
-// grader, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-//
-// The output is a pure copy plus the deterministic dossier, so two runs over
-// the same repository write byte-identical trees.
+// The game itself is static files under game/ (index.html loads
+// src/main.js, which imports scenes.js and render.js). This program's
+// one job at submission time is to hand the platform a dossier: the
+// source text and screenshot list it scores, built by the vendored
+// library exactly the way the scorer rebuilds it.
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const here = dirname(fileURLToPath(import.meta.url));
+const outputDir = process.argv[2] ?? '/output';
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-}
-
-// The scorer's caps, from the kit rules: dossier text budget, at most four
-// screenshots of 256 KiB, and the game tree limits that leave room inside
-// /output's own entry cap for screenshots/ and dossier.json.
-const dossier = buildDossier(out, {
+const dossier = buildDossier(here, {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
   game_max_bytes: 50331648,
-  game_path_max_bytes: 1000,
 });
-writeFileSync(join(out, 'dossier.json'), dossier);
-console.log(`Twin Lanterns handed in: dossier.json is ${dossier.length} bytes.`);
+
+mkdirSync(outputDir, { recursive: true });
+const target = join(outputDir, 'dossier.json');
+writeFileSync(target, dossier);
+console.log(`Twin Lanterns dossier written to ${target} (${dossier.length} bytes)`);

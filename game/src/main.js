@@ -1,32 +1,88 @@
-// Twin Lanterns — a spot-the-difference game in six postcard scenes.
+// Twin Lanterns — a spot-the-difference game across six polar nights.
 //
-// Two near-identical pictures sit side by side; click (or mark with the
-// keyboard magnifier) every place where they disagree before the lantern
-// clock runs out. Finds ring both panels and climb a combo ladder, misclicks
-// burn five seconds, and a hint lantern pulses around one unfound difference
-// for a score toll. Scenes are generated from a seed (scenes.js) and painted
-// in code (render.js), so the game plays offline from its own files.
+// Two pictures sit side by side; the right one hides a handful of
+// changes. Click a change in either picture to mark it. Misclicks cost
+// time and points, quick finds build a combo, and two hints per level
+// will point at whatever is still hiding. Restarting a level rolls the
+// score back to what it was when the level began, so there is no
+// farming the same lantern twice.
 
-import { LEVELS, PANEL_W, PANEL_H, buildLevel } from './scenes.js';
-import { drawPanel } from './render.js';
+import { PANEL_W, PANEL_H, LEVELS, buildLevel, levelCount } from './scenes.js';
 import {
-  soundFound, soundMiss, soundHint, soundClear, soundLose, soundTick,
-  toggleMute, isMuted,
-} from './audio.js';
+  drawPanel,
+  drawFoundRing,
+  drawMissedRing,
+  drawHintRing,
+  drawMisclick,
+  drawMagnifier,
+  drawButton,
+  drawHud,
+  drawOverlay,
+} from './render.js';
 
-const W = 1280, H = 720;
-const LEFT = { x: 36, y: 124 };
-const RIGHT = { x: W - 36 - PANEL_W, y: 124 };
+// ------------------------------------------------------------- layout
+
+const VIEW_W = 1280;
+const VIEW_H = 760;
+const PANEL_Y = 96;
+const LEFT_X = 24;
+const RIGHT_X = LEFT_X + PANEL_W + 32;
+const BUTTON_Y = PANEL_Y + PANEL_H + 22;
+const BUTTON_H = 46;
+
 const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
 const statusEl = document.getElementById('status');
+const ctx = canvas.getContext('2d');
 
-const params = new URLSearchParams(location.search);
-const shot = params.get('shot');
-const seed = Number(params.get('seed')) || (shot ? 7 : (Date.now() % 100000) + 1);
+canvas.width = VIEW_W;
+canvas.height = VIEW_H;
+canvas.style.maxWidth = '100vw';
+canvas.style.maxHeight = '100vh';
+canvas.style.display = 'block';
+canvas.style.margin = '0 auto';
+canvas.style.touchAction = 'manipulation';
+canvas.tabIndex = 0;
+
+function fitCanvas() {
+  const scale = Math.min(window.innerWidth / VIEW_W, window.innerHeight / VIEW_H, 1.6);
+  canvas.style.width = `${Math.floor(VIEW_W * scale)}px`;
+  canvas.style.height = `${Math.floor(VIEW_H * scale)}px`;
+}
+window.addEventListener('resize', fitCanvas);
+fitCanvas();
+
+// -------------------------------------------------------------- sound
+// Small synthesized blips; created lazily on the first user gesture so
+// browsers do not complain, and silent if audio is unavailable.
+
+let audioCtx = null;
+function beep(freq, seconds, type = 'sine', gain = 0.06) {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const osc = audioCtx.createOscillator();
+    const amp = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.value = freq;
+    amp.gain.setValueAtTime(gain, audioCtx.currentTime);
+    amp.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + seconds);
+    osc.connect(amp).connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + seconds);
+  } catch {
+    // A quiet game is still a game.
+  }
+}
+const soundFound = (combo) => beep(620 + combo * 60, 0.16, 'triangle', 0.07);
+const soundMiss = () => beep(160, 0.2, 'sawtooth', 0.04);
+const soundTick = () => beep(980, 0.06, 'square', 0.025);
+const soundClear = () => [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => beep(f, 0.22, 'triangle', 0.07), i * 110));
+const soundLose = () => [392, 330, 262].forEach((f, i) => setTimeout(() => beep(f, 0.26, 'triangle', 0.06), i * 150));
+
+// -------------------------------------------------------------- state
 
 const game = {
-  state: 'title', // title | playing | paused | cleared | lost | won
+  screen: 'menu', // menu | playing | paused | cleared | lost | won
   levelIndex: 0,
   scene: null,
   score: 0,
@@ -35,613 +91,450 @@ const game = {
   misclicks: 0,
   hintsLeft: 2,
   hintsUsed: 0,
-  timeLeft: 0,
-  totalTime: 0,
-  message: '',
-  messageUntil: 0,
-  particles: [],
-  floaters: [],
-  misses: [],
-  hint: null, // {x, y, until}
-  cursor: { side: 0, x: PANEL_W / 2, y: PANEL_H / 2, shown: false },
-  shakeUntil: 0,
+  secondsLeft: 0,
+  snapshot: null,
+  hint: null, // { diffId, remaining }
+  misclickMarks: [], // { side, x, y, age }
+  floaters: [], // { x, y, text, age, color }
+  magnifier: { side: 'left', x: PANEL_W / 2, y: PANEL_H / 2, active: false },
+  hoverButton: null,
   lastTickSecond: -1,
-  startedAt: 0,
+  time: 0,
 };
 
-function remaining() {
-  return game.scene.differences.filter((d) => !d.found).length;
-}
-function foundCount() {
-  return game.scene.differences.length - remaining();
+function announce(text) {
+  if (statusEl) statusEl.textContent = text;
 }
 
-function say(text) {
-  game.message = text;
-  game.messageUntil = performance.now() + 2600;
-  statusEl.textContent = text;
-}
-
-function loadLevel(index, keepScore = true, rollback = false) {
-  // Restarting or retrying a scene replays the same seed, so roll the run
-  // totals back to the snapshot taken when the scene began — otherwise
-  // find, restart, find again would farm score without limit.
-  if (rollback && game.levelStart) {
-    game.score = game.levelStart.score;
-    game.misclicks = game.levelStart.misclicks;
-    game.hintsUsed = game.levelStart.hintsUsed;
-    game.bestCombo = game.levelStart.bestCombo;
-    game.totalTime = game.levelStart.totalTime;
-  }
-  game.levelIndex = index;
-  game.scene = buildLevel(index, seed);
-  game.timeLeft = game.scene.level.seconds;
-  game.combo = 0;
-  game.hintsLeft = 2;
-  game.hint = null;
-  game.misses = [];
-  game.floaters = [];
-  game.particles = [];
-  game.lastTickSecond = -1;
-  if (!keepScore) {
-    game.score = 0;
-    game.misclicks = 0;
-    game.hintsUsed = 0;
-    game.bestCombo = 0;
-    game.totalTime = 0;
-  }
-  game.levelStart = {
+function takeSnapshot() {
+  game.snapshot = {
     score: game.score,
     misclicks: game.misclicks,
     hintsUsed: game.hintsUsed,
     bestCombo: game.bestCombo,
-    totalTime: game.totalTime,
   };
 }
 
+function restoreSnapshot() {
+  if (!game.snapshot) return;
+  game.score = game.snapshot.score;
+  game.misclicks = game.snapshot.misclicks;
+  game.hintsUsed = game.snapshot.hintsUsed;
+  game.bestCombo = game.snapshot.bestCombo;
+}
+
+// Start (or restart) a level. Restarting first rolls the run back to
+// the snapshot taken when the level began, so points found before a
+// restart cannot be earned a second time.
+function startLevel(index, { rollback = false } = {}) {
+  if (rollback) restoreSnapshot();
+  game.levelIndex = index;
+  game.scene = buildLevel(index);
+  game.combo = 0;
+  game.hintsLeft = 2;
+  game.hint = null;
+  game.misclickMarks = [];
+  game.floaters = [];
+  game.secondsLeft = game.scene.level.seconds;
+  game.lastTickSecond = -1;
+  game.screen = 'playing';
+  takeSnapshot();
+  announce(
+    `Level ${index + 1}, ${game.scene.level.name}. Find ${game.scene.differences.length} differences.`,
+  );
+}
+
 function startRun() {
-  loadLevel(0, false);
-  game.state = 'playing';
-  game.startedAt = performance.now();
-  say(`${game.scene.level.name}: find ${game.scene.differences.length} differences.`);
+  game.score = 0;
+  game.misclicks = 0;
+  game.hintsUsed = 0;
+  game.bestCombo = 0;
+  startLevel(0);
 }
 
-function burst(x, y, color) {
-  for (let i = 0; i < 22; i++) {
-    const a = (i / 22) * Math.PI * 2 + Math.random() * 0.3;
-    const v = 40 + Math.random() * 110;
-    game.particles.push({
-      x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 30,
-      life: 0.75, max: 0.75, color, r: 2 + Math.random() * 3,
-    });
+function foundCount() {
+  return game.scene.differences.filter((d) => d.found).length;
+}
+
+function addFloater(side, x, y, text, color) {
+  const ox = side === 'left' ? LEFT_X : RIGHT_X;
+  game.floaters.push({ x: ox + x, y: PANEL_Y + y, text, age: 0, color });
+}
+
+// ------------------------------------------------------------- actions
+
+function markAt(side, localX, localY) {
+  if (game.screen !== 'playing') return;
+  const open = game.scene.differences.filter((d) => !d.found);
+  // Nearest difference whose ring contains the click wins, so a click
+  // in the overlap of two rings credits the closer one.
+  let best = null;
+  let bestDist = Infinity;
+  for (const diff of open) {
+    const dist = Math.hypot(diff.x - localX, diff.y - localY);
+    if (dist <= diff.r && dist < bestDist) {
+      best = diff;
+      bestDist = dist;
+    }
   }
-}
-
-function floater(x, y, text, color) {
-  game.floaters.push({ x, y, text, color, life: 1.15 });
-}
-
-const PRAISE = ['Found it!', 'Sharp eyes!', 'There it is!', 'Got one!', 'Keen spot!', 'Yes — that one!'];
-
-function markAt(side, px, py) {
-  if (game.state !== 'playing') return;
-  const origin = side === 0 ? LEFT : RIGHT;
-  // Nearest ring wins: big objects have wide hit radii that can overlap.
-  const nearest = (found) => game.scene.differences
-    .filter((d) => d.found === found && Math.hypot(d.x - px, d.y - py) <= d.r + 6)
-    .sort((a, b) => Math.hypot(a.x - px, a.y - py) - Math.hypot(b.x - px, b.y - py))[0];
-  const hit = nearest(false);
-  const already = nearest(true);
-  if (already && !hit) { say('That one is already ringed.'); return; }
-  if (hit) {
-    hit.found = true;
-    hit.foundAt = performance.now();
+  if (best) {
+    best.found = true;
     game.combo += 1;
     game.bestCombo = Math.max(game.bestCombo, game.combo);
-    const points = 100 + (game.combo - 1) * 25;
+    const points = 100 + 25 * (game.combo - 1);
     game.score += points;
-    soundFound(game.combo - 1);
-    burst(origin.x + hit.x, origin.y + hit.y, '#ffd166');
-    burst((side === 0 ? RIGHT : LEFT).x + hit.x, origin.y + hit.y, '#7bf1c8');
-    floater(origin.x + hit.x, origin.y + hit.y - 34, `+${points}`, '#ffd166');
-    const left = remaining();
-    say(left === 0 ? 'Scene cleared!' : `${PRAISE[(game.combo - 1) % PRAISE.length]} ${left} to go.`);
-    if (left === 0) clearLevel();
-  } else {
-    game.combo = 0;
-    game.misclicks += 1;
-    game.timeLeft = Math.max(0, game.timeLeft - 5);
-    game.score = Math.max(0, game.score - 30);
-    game.misses.push({ side, x: px, y: py, at: performance.now() });
-    game.shakeUntil = performance.now() + 260;
-    soundMiss();
-    floater(origin.x + px, origin.y + py - 26, '-5s', '#ff7b7b');
-    say('No difference there — five seconds burned.');
-    if (game.timeLeft <= 0) loseLevel();
+    addFloater(side, best.x, best.y - best.r, `+${points}`, '#ffd23f');
+    if (game.hint && game.hint.diffId === best.id) game.hint = null;
+    soundFound(game.combo);
+    announce(`Found ${foundCount()} of ${game.scene.differences.length}.`);
+    if (foundCount() === game.scene.differences.length) clearLevel();
+    return;
   }
+  // A misclick: five seconds and thirty points, combo gone.
+  game.combo = 0;
+  game.misclicks += 1;
+  game.score = Math.max(0, game.score - 30);
+  game.secondsLeft = Math.max(0, game.secondsLeft - 5);
+  game.misclickMarks.push({ side, x: localX, y: localY, age: 0 });
+  addFloater(side, localX, localY - 18, '-5s', '#ff6b6b');
+  soundMiss();
+  announce('Not a difference. Five seconds lost.');
+  if (game.secondsLeft <= 0) loseLevel();
+}
+
+function useHint() {
+  if (game.screen !== 'playing' || game.hintsLeft <= 0) return;
+  const open = game.scene.differences.filter((d) => !d.found);
+  if (open.length === 0) return;
+  const diff = open[Math.floor(Math.random() * open.length)];
+  game.hintsLeft -= 1;
+  game.hintsUsed += 1;
+  game.score = Math.max(0, game.score - 100);
+  game.hint = { diffId: diff.id, remaining: 2.6 };
+  addFloater('right', diff.x, diff.y - diff.r - 6, 'Hint -100', '#78e6ff');
+  beep(880, 0.14, 'sine', 0.05);
+  announce(`Hint used. ${game.hintsLeft} left this level.`);
 }
 
 function clearLevel() {
-  const bonus = Math.round(game.timeLeft) * 5;
+  const bonus = Math.floor(game.secondsLeft) * 5;
   game.score += bonus;
+  game.lastBonus = bonus;
   soundClear();
-  if (game.levelIndex >= LEVELS.length - 1) {
-    game.state = 'won';
-    say(`All six scenes cleared! Final score ${game.score}.`);
+  if (game.levelIndex + 1 >= levelCount()) {
+    game.screen = 'won';
+    announce(`You cleared every level. Final score ${game.score}.`);
   } else {
-    game.state = 'cleared';
-    game.clearBonus = bonus;
-    say(`${game.scene.level.name} cleared — time bonus +${bonus}.`);
+    game.screen = 'cleared';
+    announce(`Level clear. Time bonus ${bonus}. Score ${game.score}.`);
   }
 }
 
 function loseLevel() {
-  game.state = 'lost';
+  game.screen = 'lost';
+  game.hint = null;
   soundLose();
-  say(`Time up — ${remaining()} differences stayed hidden.`);
+  announce(
+    `Time up. ${game.scene.differences.length - foundCount()} differences were still hiding, circled in red.`,
+  );
 }
 
-function useHint() {
-  if (game.state !== 'playing') return;
-  const open = game.scene.differences.filter((d) => !d.found);
-  if (!open.length) return;
-  if (game.hintsLeft <= 0) { say('No hint lanterns left in this scene.'); return; }
-  game.hintsLeft -= 1;
-  game.hintsUsed += 1;
-  game.score = Math.max(0, game.score - 100);
-  const target = open[Math.floor(Math.random() * open.length)];
-  game.hint = { x: target.x, y: target.y, until: performance.now() + 2400 };
-  soundHint();
-  say('The lantern glows near one difference… (-100)');
+function togglePause() {
+  if (game.screen === 'playing') {
+    game.screen = 'paused';
+    announce('Paused.');
+  } else if (game.screen === 'paused') {
+    game.screen = 'playing';
+    announce('Resumed.');
+  }
 }
 
-// ---------- layout helpers ----------
-function roundRect(x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
+// -------------------------------------------------------------- buttons
+
+function currentButtons() {
+  const mid = VIEW_W / 2;
+  const mk = (id, label, x, w = 190, disabled = false) => ({
+    id, label, x, y: BUTTON_Y, w, h: BUTTON_H, disabled,
+  });
+  switch (game.screen) {
+    case 'menu':
+      return [mk('start', 'Start the hunt', mid - 130, 260)];
+    case 'playing':
+      return [
+        mk('hint', `Hint (${game.hintsLeft})`, mid - 310, 190, game.hintsLeft <= 0),
+        mk('pause', 'Pause', mid - 95),
+        mk('restart', 'Restart level', mid + 120),
+      ];
+    case 'paused':
+      return [mk('resume', 'Resume', mid - 215), mk('restart', 'Restart level', mid + 25)];
+    case 'cleared':
+      return [mk('next', 'Next level', mid - 215), mk('menu', 'Menu', mid + 25)];
+    case 'lost':
+      return [mk('retry', 'Try again', mid - 215), mk('menu', 'Menu', mid + 25)];
+    case 'won':
+      return [mk('again', 'Play again', mid - 215), mk('menu', 'Menu', mid + 25)];
+    default:
+      return [];
+  }
 }
-function text(str, x, y, size, color, align = 'left', weight = 700) {
-  ctx.font = `${weight} ${size}px "Segoe UI", system-ui, sans-serif`;
-  ctx.fillStyle = color;
-  ctx.textAlign = align;
+
+function pressButton(id) {
+  if (id === 'start' || id === 'again') startRun();
+  else if (id === 'hint') useHint();
+  else if (id === 'pause' || id === 'resume') togglePause();
+  else if (id === 'restart' || id === 'retry') startLevel(game.levelIndex, { rollback: true });
+  else if (id === 'next') startLevel(game.levelIndex + 1);
+  else if (id === 'menu') {
+    game.screen = 'menu';
+    game.scene = buildLevel(0);
+    announce('Twin Lanterns. Press Start the hunt.');
+  }
+}
+
+// ---------------------------------------------------------------- input
+
+function toViewCoords(event) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: ((event.clientX - rect.left) / rect.width) * VIEW_W,
+    y: ((event.clientY - rect.top) / rect.height) * VIEW_H,
+  };
+}
+
+function panelAt(x, y) {
+  if (y < PANEL_Y || y > PANEL_Y + PANEL_H) return null;
+  if (x >= LEFT_X && x <= LEFT_X + PANEL_W) return { side: 'left', x: x - LEFT_X, y: y - PANEL_Y };
+  if (x >= RIGHT_X && x <= RIGHT_X + PANEL_W) return { side: 'right', x: x - RIGHT_X, y: y - PANEL_Y };
+  return null;
+}
+
+canvas.addEventListener('pointerdown', (event) => {
+  canvas.focus();
+  const { x, y } = toViewCoords(event);
+  for (const button of currentButtons()) {
+    if (!button.disabled && x >= button.x && x <= button.x + button.w && y >= button.y && y <= button.y + button.h) {
+      pressButton(button.id);
+      return;
+    }
+  }
+  const panel = panelAt(x, y);
+  if (panel) {
+    game.magnifier.active = false;
+    markAt(panel.side, panel.x, panel.y);
+  }
+});
+
+canvas.addEventListener('pointermove', (event) => {
+  const { x, y } = toViewCoords(event);
+  game.hoverButton = null;
+  for (const button of currentButtons()) {
+    if (x >= button.x && x <= button.x + button.w && y >= button.y && y <= button.y + button.h) {
+      game.hoverButton = button.id;
+    }
+  }
+  canvas.style.cursor = game.hoverButton ? 'pointer' : 'crosshair';
+});
+
+window.addEventListener('keydown', (event) => {
+  const key = event.key.toLowerCase();
+  if (key === ' ' || key.startsWith('arrow')) event.preventDefault();
+
+  if (game.screen === 'menu' && (key === 'enter' || key === ' ')) return startRun();
+  if (game.screen === 'cleared' && key === 'enter') return startLevel(game.levelIndex + 1);
+  if (game.screen === 'lost' && key === 'enter') return startLevel(game.levelIndex, { rollback: true });
+  if (game.screen === 'won' && key === 'enter') return startRun();
+
+  if (key === 'p' || key === ' ') return togglePause();
+  if (key === 'r' && (game.screen === 'playing' || game.screen === 'paused' || game.screen === 'lost')) {
+    return startLevel(game.levelIndex, { rollback: true });
+  }
+  if (key === 'h') return useHint();
+
+  // Magnifier: arrows move it, Tab swaps picture, Enter marks.
+  const mag = game.magnifier;
+  const step = event.shiftKey ? 42 : 14;
+  if (key.startsWith('arrow')) {
+    mag.active = true;
+    if (key === 'arrowleft') mag.x -= step;
+    if (key === 'arrowright') mag.x += step;
+    if (key === 'arrowup') mag.y -= step;
+    if (key === 'arrowdown') mag.y += step;
+    mag.x = Math.min(Math.max(mag.x, 8), PANEL_W - 8);
+    mag.y = Math.min(Math.max(mag.y, 8), PANEL_H - 8);
+  } else if (key === 'tab') {
+    event.preventDefault();
+    mag.active = true;
+    mag.side = mag.side === 'left' ? 'right' : 'left';
+  } else if (key === 'enter' && game.screen === 'playing') {
+    markAt(mag.side, mag.x, mag.y);
+  }
+});
+
+// --------------------------------------------------------------- update
+
+function update(dt) {
+  game.time += dt;
+  for (const mark of game.misclickMarks) mark.age += dt;
+  game.misclickMarks = game.misclickMarks.filter((m) => m.age < 0.8);
+  for (const floater of game.floaters) floater.age += dt;
+  game.floaters = game.floaters.filter((f) => f.age < 1.4);
+
+  if (game.screen !== 'playing') return;
+
+  // The clock, the hint ring, and everything else freeze together
+  // while paused, because update simply stops here.
+  game.secondsLeft = Math.max(0, game.secondsLeft - dt);
+  if (game.hint) {
+    game.hint.remaining -= dt;
+    if (game.hint.remaining <= 0) game.hint = null;
+  }
+  const whole = Math.ceil(game.secondsLeft);
+  if (whole <= 10 && whole > 0 && whole !== game.lastTickSecond) {
+    game.lastTickSecond = whole;
+    soundTick();
+  }
+  if (game.secondsLeft <= 0) loseLevel();
+}
+
+// ----------------------------------------------------------------- draw
+
+function drawScene() {
+  const { scene } = game;
+  drawPanel(ctx, scene.level, scene.left, LEFT_X, PANEL_Y);
+  drawPanel(ctx, scene.level, scene.right, RIGHT_X, PANEL_Y);
+
+  for (const diff of scene.differences) {
+    if (diff.found) {
+      drawFoundRing(ctx, LEFT_X + diff.x, PANEL_Y + diff.y, diff.r, game.time);
+      drawFoundRing(ctx, RIGHT_X + diff.x, PANEL_Y + diff.y, diff.r, game.time);
+    } else if (game.screen === 'lost') {
+      drawMissedRing(ctx, LEFT_X + diff.x, PANEL_Y + diff.y, diff.r);
+      drawMissedRing(ctx, RIGHT_X + diff.x, PANEL_Y + diff.y, diff.r);
+    }
+  }
+
+  if (game.hint && game.screen === 'playing') {
+    const diff = scene.differences.find((d) => d.id === game.hint.diffId);
+    if (diff && !diff.found) {
+      const t = 2.6 - game.hint.remaining;
+      drawHintRing(ctx, LEFT_X + diff.x, PANEL_Y + diff.y, diff.r, t);
+      drawHintRing(ctx, RIGHT_X + diff.x, PANEL_Y + diff.y, diff.r, t);
+    }
+  }
+
+  for (const mark of game.misclickMarks) {
+    const ox = mark.side === 'left' ? LEFT_X : RIGHT_X;
+    drawMisclick(ctx, ox + mark.x, PANEL_Y + mark.y, mark.age);
+  }
+
+  if (game.magnifier.active && game.screen === 'playing') {
+    const ox = game.magnifier.side === 'left' ? LEFT_X : RIGHT_X;
+    drawMagnifier(ctx, ox + game.magnifier.x, PANEL_Y + game.magnifier.y);
+  }
+}
+
+function drawFloaters() {
+  ctx.save();
+  ctx.font = '700 21px system-ui, sans-serif';
+  ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(str, x, y);
-}
-function pill(x, y, w, h, fill) {
-  roundRect(x, y, w, h, h / 2);
-  ctx.fillStyle = fill;
-  ctx.fill();
-}
-
-const BUTTONS = [
-  { id: 'hint', label: () => `Hint lantern (${game.hintsLeft})  H`, x: 36, y: 648, w: 252, h: 44 },
-  { id: 'pause', label: () => (game.state === 'paused' ? 'Resume  P' : 'Pause  P'), x: 304, y: 648, w: 150, h: 44 },
-  { id: 'restart', label: () => 'Restart scene  R', x: 470, y: 648, w: 208, h: 44 },
-  { id: 'mute', label: () => (isMuted() ? 'Sound off  M' : 'Sound on  M'), x: 694, y: 648, w: 176, h: 44 },
-];
-
-function drawHeader(now) {
-  text('🏮 Twin Lanterns', 36, 38, 34, '#ffe9a3');
-  text(`Scene ${game.levelIndex + 1} of ${LEVELS.length} · ${game.scene.level.name}`, 38, 74, 19, '#aebbe8', 'left', 600);
-
-  // The counter the whole game hangs on: found, total, and how many remain.
-  const total = game.scene.differences.length;
-  const found = foundCount();
-  pill(430, 18, 420, 58, 'rgba(255,209,102,0.16)');
-  ctx.strokeStyle = 'rgba(255,209,102,0.65)';
-  ctx.lineWidth = 2;
-  roundRect(430, 18, 420, 58, 29);
-  ctx.stroke();
-  text(`${found} / ${total} found`, 640, 38, 27, '#ffd166', 'center', 800);
-  text(remaining() === 1 ? '1 difference remains' : `${remaining()} differences remain`, 640, 64, 16, '#ffe9a3', 'center', 600);
-  for (let i = 0; i < total; i++) {
-    ctx.beginPath();
-    ctx.arc(640 + (i - (total - 1) / 2) * 26, 92, 7, 0, Math.PI * 2);
-    ctx.fillStyle = i < found ? '#ffd166' : 'rgba(174,187,232,0.35)';
-    ctx.fill();
+  for (const floater of game.floaters) {
+    ctx.globalAlpha = Math.max(0, 1 - floater.age / 1.4);
+    ctx.fillStyle = floater.color;
+    ctx.shadowColor = 'rgba(0,0,0,0.6)';
+    ctx.shadowBlur = 4;
+    ctx.fillText(floater.text, floater.x, floater.y - floater.age * 42);
   }
-
-  const secs = Math.max(0, Math.ceil(game.timeLeft));
-  const danger = game.state === 'playing' && secs <= 15;
-  const pulse = danger && Math.floor(now / 300) % 2 === 0;
-  text(`${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`, 1244, 36, 34,
-    danger ? (pulse ? '#ff7b7b' : '#ffb3b3') : '#f4f1de', 'right', 800);
-  text(`Score ${game.score}${game.combo > 1 ? `   ·   combo x${game.combo}` : ''}`, 1244, 72, 19, '#aebbe8', 'right', 600);
-
-  // Lantern-clock bar: drains across the whole width, reddens near the end.
-  const frac = Math.max(0, game.timeLeft / game.scene.level.seconds);
-  pill(36, 104, W - 72, 10, 'rgba(174,187,232,0.22)');
-  if (frac > 0) pill(36, 104, (W - 72) * frac, 10, danger ? '#ff7b7b' : '#ffd166');
+  ctx.restore();
 }
 
-function drawMarkers(origin, now) {
-  for (const d of game.scene.differences) {
-    if (d.found) {
-      const age = Math.min(1, (now - (d.foundAt || 0)) / 320);
-      const r = d.r * (1.5 - 0.5 * age);
-      ctx.beginPath();
-      ctx.arc(origin.x + d.x, origin.y + d.y, r, 0, Math.PI * 2);
-      ctx.strokeStyle = '#ffd166';
-      ctx.lineWidth = 4;
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(origin.x + d.x, origin.y + d.y, r + 5, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(255,209,102,0.35)';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      text('✓', origin.x + d.x + r * 0.72, origin.y + d.y - r * 0.72, 20, '#ffd166', 'center', 800);
-    } else if (game.state === 'lost') {
-      ctx.beginPath();
-      ctx.arc(origin.x + d.x, origin.y + d.y, d.r, 0, Math.PI * 2);
-      ctx.strokeStyle = '#ff7b7b';
-      ctx.lineWidth = 3;
-      ctx.setLineDash([8, 6]);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-  }
-  if (game.hint && now < game.hint.until) {
-    const t = 1 - (game.hint.until - now) / 2400;
-    for (const o of [LEFT, RIGHT]) {
-      const r = 26 + Math.sin(t * Math.PI * 6) * 10 + t * 18;
-      ctx.beginPath();
-      ctx.arc(o.x + game.hint.x, o.y + game.hint.y, r, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(123,241,200,${0.9 - t * 0.5})`;
-      ctx.lineWidth = 4;
-      ctx.stroke();
-    }
-  }
-}
+function draw() {
+  const bg = ctx.createLinearGradient(0, 0, 0, VIEW_H);
+  bg.addColorStop(0, '#0a1830');
+  bg.addColorStop(1, '#12283f');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
 
-function drawPanels(now) {
-  const shake = now < game.shakeUntil ? Math.sin(now / 18) * 4 : 0;
-  for (const [origin, mutated, label] of [[LEFT, false, 'ORIGINAL'], [RIGHT, true, 'TWIN']]) {
-    ctx.save();
-    ctx.translate(shake, 0);
-    ctx.shadowColor = 'rgba(0,0,0,0.45)';
-    ctx.shadowBlur = 18;
-    ctx.shadowOffsetY = 6;
-    roundRect(origin.x - 4, origin.y - 4, PANEL_W + 8, PANEL_H + 8, 14);
-    ctx.fillStyle = '#1b2450';
-    ctx.fill();
-    ctx.restore();
-    ctx.save();
-    ctx.translate(shake, 0);
-    roundRect(origin.x, origin.y, PANEL_W, PANEL_H, 10);
-    ctx.clip();
-    drawPanel(ctx, game.scene, mutated, origin.x, origin.y);
-    ctx.restore();
-    ctx.save();
-    ctx.translate(shake, 0);
-    drawMarkers(origin, now);
-    pill(origin.x + 12, origin.y + 12, 118, 28, 'rgba(11,16,38,0.62)');
-    text(label, origin.x + 71, origin.y + 27, 15, '#ffe9a3', 'center', 800);
-    ctx.restore();
-  }
-  // Misses: a fading red X where the player guessed wrong.
-  game.misses = game.misses.filter((m) => now - m.at < 900);
-  for (const m of game.misses) {
-    const o = m.side === 0 ? LEFT : RIGHT;
-    const a = 1 - (now - m.at) / 900;
-    ctx.strokeStyle = `rgba(255,90,90,${a})`;
-    ctx.lineWidth = 4;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(o.x + m.x - 13, o.y + m.y - 13); ctx.lineTo(o.x + m.x + 13, o.y + m.y + 13);
-    ctx.moveTo(o.x + m.x + 13, o.y + m.y - 13); ctx.lineTo(o.x + m.x - 13, o.y + m.y + 13);
-    ctx.stroke();
-  }
-  // Keyboard magnifier.
-  if (game.cursor.shown && game.state === 'playing') {
-    const o = game.cursor.side === 0 ? LEFT : RIGHT;
-    const cx = o.x + game.cursor.x, cy = o.y + game.cursor.y;
-    ctx.beginPath();
-    ctx.arc(cx, cy, 30, 0, Math.PI * 2);
-    ctx.strokeStyle = '#7bf1c8';
-    ctx.lineWidth = 3;
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(cx - 42, cy); ctx.lineTo(cx - 18, cy);
-    ctx.moveTo(cx + 18, cy); ctx.lineTo(cx + 42, cy);
-    ctx.moveTo(cx, cy - 42); ctx.lineTo(cx, cy - 18);
-    ctx.moveTo(cx, cy + 18); ctx.lineTo(cx, cy + 42);
-    ctx.stroke();
-  }
-}
+  if (!game.scene) game.scene = buildLevel(0);
+  drawHud(ctx, {
+    width: VIEW_W,
+    levelName: game.scene.level.name,
+    levelIndex: game.levelIndex,
+    levelTotal: levelCount(),
+    found: foundCount(),
+    total: game.scene.differences.length,
+    secondsLeft: game.screen === 'menu' ? game.scene.level.seconds : game.secondsLeft,
+    score: game.score,
+    combo: game.combo,
+    urgent: game.screen === 'playing' && game.secondsLeft <= 10,
+  });
+  drawScene();
+  drawFloaters();
 
-function drawFooter(now) {
-  const showMessage = now < game.messageUntil && game.message;
-  text(showMessage ? game.message : 'Click a difference in either picture. Wrong clicks burn 5 seconds.',
-    36, 620, 20, showMessage ? '#ffe9a3' : '#aebbe8', 'left', 600);
-  text('Arrows move magnifier · Enter marks · Tab switches picture', 1244, 620, 16, '#7d8ac0', 'right', 600);
-  for (const b of BUTTONS) {
-    roundRect(b.x, b.y, b.w, b.h, 12);
-    ctx.fillStyle = 'rgba(174,187,232,0.14)';
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(174,187,232,0.45)';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    text(b.label(), b.x + b.w / 2, b.y + b.h / 2 + 1, 18, '#f4f1de', 'center', 700);
-  }
-  // Scene progress lanterns.
-  for (let i = 0; i < LEVELS.length; i++) {
-    const x = 960 + i * 46, y = 670;
-    ctx.beginPath();
-    ctx.arc(x, y, 13, 0, Math.PI * 2);
-    ctx.fillStyle = i < game.levelIndex ? '#ffd166'
-      : i === game.levelIndex ? '#7bf1c8' : 'rgba(174,187,232,0.25)';
-    ctx.fill();
-    text(String(i + 1), x, y + 1, 15, '#10142e', 'center', 800);
-  }
-}
-
-function overlayCard(title, lines, action) {
-  ctx.fillStyle = 'rgba(8,11,30,0.72)';
-  ctx.fillRect(0, 0, W, H);
-  roundRect(340, 150, 600, 420, 22);
-  ctx.fillStyle = '#171f47';
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(255,209,102,0.7)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  text(title, 640, 215, 42, '#ffe9a3', 'center', 800);
-  lines.forEach((line, i) => text(line, 640, 275 + i * 36, 21, '#dfe6ff', 'center', 600));
-  pill(490, 478, 300, 56, '#ffd166');
-  text(action, 640, 507, 24, '#10142e', 'center', 800);
-  game.actionRect = { x: 490, y: 478, w: 300, h: 56 };
-}
-
-function grade() {
-  const par = 5200;
-  if (game.score >= par && game.misclicks <= 4) return 'S — Lantern Master';
-  if (game.score >= 4200) return 'A — Sharp-eyed';
-  if (game.score >= 3200) return 'B — Keen observer';
-  return 'C — Warming up';
-}
-
-function draw(now) {
-  const g = ctx.createLinearGradient(0, 0, 0, H);
-  g.addColorStop(0, '#10142e');
-  g.addColorStop(1, '#1d2757');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, W, H);
-  drawHeader(now);
-  drawPanels(now);
-  drawFooter(now);
-
-  // Particles and floating score text.
-  for (const p of game.particles) {
-    ctx.globalAlpha = Math.max(0, p.life / p.max);
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-    ctx.fillStyle = p.color;
-    ctx.fill();
-  }
-  ctx.globalAlpha = 1;
-  for (const f of game.floaters) {
-    ctx.globalAlpha = Math.min(1, f.life);
-    text(f.text, f.x, f.y, 24, f.color, 'center', 800);
-  }
-  ctx.globalAlpha = 1;
-
-  if (game.state === 'title') {
-    overlayCard('🏮 Twin Lanterns', [
-      'Two postcards, almost twins. Spot every difference',
-      'before the lantern clock burns down.',
-      '',
-      'Click either picture to ring a difference.',
-      'Wrong clicks cost 5 seconds. Streaks build combo points.',
-      'Six scenes, each denser and sneakier than the last.',
-    ], 'Start hunting  (Enter)');
-  } else if (game.state === 'paused') {
-    overlayCard('Paused', ['The lanterns wait for you.', `Scene ${game.levelIndex + 1} · ${foundCount()} of ${game.scene.differences.length} found.`], 'Resume  (P)');
-  } else if (game.state === 'cleared') {
-    overlayCard(`${game.scene.level.name} cleared!`, [
-      `Time bonus +${game.clearBonus}`,
-      `Score ${game.score} · best combo x${Math.max(1, game.bestCombo)}`,
-      '',
-      `Next: ${LEVELS[game.levelIndex + 1].name} — ${LEVELS[game.levelIndex + 1].differences} differences,`,
-      'denser scene, subtler tricks.',
-    ], 'Next scene  (Enter)');
-  } else if (game.state === 'lost') {
-    overlayCard('The lantern went out', [
-      `${remaining()} differences stayed hidden — they are ringed in red.`,
-      `Score ${game.score}. Study them, then try the scene again.`,
-    ], 'Retry scene  (Enter)');
-  } else if (game.state === 'won') {
-    overlayCard('All six scenes cleared! 🏮', [
+  if (game.screen === 'menu') {
+    drawOverlay(ctx, VIEW_W, VIEW_H, 'Twin Lanterns', [
+      'Two pictures, one polar night, a few quiet changes.',
+      'Click a difference in either picture to mark it.',
+      'Misclicks cost 5 seconds. Hints cost 100 points.',
+      'Clear all six levels from Aurora Harbor to Midnight Station.',
+    ]);
+  } else if (game.screen === 'paused') {
+    drawOverlay(ctx, VIEW_W, VIEW_H, 'Paused', [
+      'The lanterns wait. So does the clock.',
+      'Press P or Resume to keep hunting.',
+    ], 'rgba(120, 200, 255, 0.8)');
+  } else if (game.screen === 'cleared') {
+    drawOverlay(ctx, VIEW_W, VIEW_H, `${game.scene.level.name} clear`, [
+      `Time bonus +${game.lastBonus || 0}`,
+      `Best combo ×${Math.max(game.bestCombo, 1)} · Misclicks ${game.misclicks}`,
+      `Score ${game.score}`,
+    ]);
+  } else if (game.screen === 'lost') {
+    const missed = game.scene.differences.length - foundCount();
+    drawOverlay(ctx, VIEW_W, VIEW_H, 'The night wins this one', [
+      `${missed} difference${missed === 1 ? '' : 's'} still hiding, circled in red.`,
+      'Restarting rolls your score back to the level start.',
+      `Score ${game.score}`,
+    ], 'rgba(230, 57, 70, 0.85)');
+  } else if (game.screen === 'won') {
+    drawOverlay(ctx, VIEW_W, VIEW_H, 'Every lantern accounted for', [
       `Final score ${game.score}`,
-      `Grade: ${grade()}`,
-      `Best combo x${Math.max(1, game.bestCombo)} · misclicks ${game.misclicks} · hints used ${game.hintsUsed}`,
-      '',
-      'Every twin told apart. The lanterns can rest.',
-    ], 'Play again  (Enter)');
+      `Best combo ×${Math.max(game.bestCombo, 1)} · Misclicks ${game.misclicks} · Hints ${game.hintsUsed}`,
+      'Six levels, one long night, nothing left hiding.',
+    ]);
   }
+
+  for (const button of currentButtons()) {
+    drawButton(ctx, button, game.hoverButton === button.id);
+  }
+
+  ctx.save();
+  ctx.font = '500 13px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(185, 207, 228, 0.75)';
+  ctx.textAlign = 'center';
+  ctx.fillText(
+    'Click either picture · Arrows + Enter mark · Tab swaps side · H hint · P pause · R restart',
+    VIEW_W / 2,
+    VIEW_H - 14,
+  );
+  ctx.restore();
 }
 
-// ---------- simulation ----------
+// ----------------------------------------------------------------- loop
+
 let lastFrame = performance.now();
 function frame(now) {
   const dt = Math.min(0.05, (now - lastFrame) / 1000);
   lastFrame = now;
-  if (game.state === 'playing' && !shot) {
-    game.timeLeft -= dt;
-    game.totalTime += dt;
-    const secs = Math.ceil(game.timeLeft);
-    if (secs <= 10 && secs >= 1 && secs !== game.lastTickSecond) {
-      game.lastTickSecond = secs;
-      soundTick();
-    }
-    if (game.timeLeft <= 0) {
-      game.timeLeft = 0;
-      loseLevel();
-    }
-  }
-  for (const p of game.particles) {
-    p.life -= dt;
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    p.vy += 260 * dt;
-  }
-  game.particles = game.particles.filter((p) => p.life > 0);
-  for (const f of game.floaters) {
-    f.life -= dt;
-    f.y -= 42 * dt;
-  }
-  game.floaters = game.floaters.filter((f) => f.life > 0);
-  draw(now);
+  update(dt);
+  draw();
   requestAnimationFrame(frame);
 }
 
-// ---------- input ----------
-function toGame(ev) {
-  const rect = canvas.getBoundingClientRect();
-  const scale = Math.min(rect.width / W, rect.height / H);
-  const ox = (rect.width - W * scale) / 2;
-  const oy = (rect.height - H * scale) / 2;
-  return { x: (ev.clientX - rect.left - ox) / scale, y: (ev.clientY - rect.top - oy) / scale };
-}
-
-function setPaused(paused) {
-  // Freeze the hint lantern's remaining glow while paused instead of
-  // letting its wall-clock deadline expire behind the pause card.
-  const now = performance.now();
-  if (paused && game.state === 'playing') {
-    if (game.hint) game.hint.leftMs = Math.max(0, game.hint.until - now);
-    game.state = 'paused';
-  } else if (!paused && game.state === 'paused') {
-    if (game.hint && game.hint.leftMs != null) {
-      game.hint.until = now + game.hint.leftMs;
-      game.hint.leftMs = null;
-    }
-    game.state = 'playing';
-  }
-}
-
-function primaryAction() {
-  if (game.state === 'title' || game.state === 'won') startRun();
-  else if (game.state === 'cleared') {
-    loadLevel(game.levelIndex + 1);
-    game.state = 'playing';
-    say(`${game.scene.level.name}: find ${game.scene.differences.length} differences.`);
-  } else if (game.state === 'lost') {
-    loadLevel(game.levelIndex, true, true);
-    game.state = 'playing';
-    say(`${game.scene.level.name} again — ${game.scene.differences.length} differences.`);
-  } else if (game.state === 'paused') setPaused(false);
-}
-
-canvas.addEventListener('pointerdown', (ev) => {
-  const p = toGame(ev);
-  if (game.state !== 'playing') {
-    const a = game.actionRect;
-    if (a && p.x >= a.x && p.x <= a.x + a.w && p.y >= a.y && p.y <= a.y + a.h) primaryAction();
-    return;
-  }
-  for (const b of BUTTONS) {
-    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) {
-      if (b.id === 'hint') useHint();
-      else if (b.id === 'pause') setPaused(true);
-      else if (b.id === 'restart') { loadLevel(game.levelIndex, true, true); say('Scene restarted.'); }
-      else if (b.id === 'mute') say(toggleMute() ? 'Sound off.' : 'Sound on.');
-      return;
-    }
-  }
-  for (const [side, origin] of [[0, LEFT], [1, RIGHT]]) {
-    const px = p.x - origin.x, py = p.y - origin.y;
-    if (px >= 0 && px <= PANEL_W && py >= 0 && py <= PANEL_H) {
-      game.cursor = { side, x: px, y: py, shown: false };
-      markAt(side, px, py);
-      return;
-    }
-  }
-});
-
-window.addEventListener('keydown', (ev) => {
-  const key = ev.key.toLowerCase();
-  const step = ev.shiftKey ? 6 : 18;
-  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(key)) ev.preventDefault();
-  if (key === 'enter' || (key === ' ' && game.state !== 'playing')) {
-    if (game.state === 'playing' && key === 'enter') {
-      game.cursor.shown = true;
-      markAt(game.cursor.side, game.cursor.x, game.cursor.y);
-    } else primaryAction();
-    return;
-  }
-  if (key === 'h') useHint();
-  else if (key === 'm') say(toggleMute() ? 'Sound off.' : 'Sound on.');
-  else if (key === 'p') {
-    if (game.state === 'playing') setPaused(true);
-    else if (game.state === 'paused') setPaused(false);
-  } else if (key === 'r' && (game.state === 'playing' || game.state === 'lost')) {
-    loadLevel(game.levelIndex, true, true);
-    game.state = 'playing';
-    say('Scene restarted.');
-  } else if (key === 'tab') {
-    ev.preventDefault();
-    game.cursor.side = game.cursor.side ? 0 : 1;
-    game.cursor.shown = true;
-  } else if (game.state === 'playing') {
-    const c = game.cursor;
-    if (key === 'arrowleft' || key === 'a') c.x -= step;
-    else if (key === 'arrowright' || key === 'd') c.x += step;
-    else if (key === 'arrowup' || key === 'w') c.y -= step;
-    else if (key === 'arrowdown' || key === 's') c.y += step;
-    else if (key === ' ') { c.shown = true; markAt(c.side, c.x, c.y); return; }
-    else return;
-    c.x = Math.max(8, Math.min(PANEL_W - 8, c.x));
-    c.y = Math.max(8, Math.min(PANEL_H - 8, c.y));
-    c.shown = true;
-  }
-});
-
-function resize() {
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  canvas.width = Math.round(window.innerWidth * dpr);
-  canvas.height = Math.round(window.innerHeight * dpr);
-  const scale = Math.min(canvas.width / W, canvas.height / H);
-  ctx.setTransform(scale, 0, 0, scale, (canvas.width - W * scale) / 2, (canvas.height - H * scale) / 2);
-}
-window.addEventListener('resize', resize);
-resize();
-
-// ---------- screenshot poses (shots.json) ----------
-// Each pose stages a real mid-game moment deterministically: differences
-// already ringed on both panels, several still hidden, counter mid-count.
-function stageShot() {
-  const poses = {
-    cover: { level: 1, found: 3, score: 425, combo: 3, time: 96 },
-    play: { level: 3, found: 3, score: 1480, combo: 2, time: 82 },
-    hint: { level: 4, found: 4, score: 2210, combo: 4, time: 64, hint: true },
-    win: { level: 5, found: 10, score: 5480, combo: 6, time: 41, won: true },
-  };
-  const pose = poses[shot] || poses.cover;
-  loadLevel(pose.level, false);
-  game.score = pose.score;
-  game.combo = pose.combo;
-  game.bestCombo = Math.max(pose.combo, 5);
-  game.misclicks = pose.won ? 3 : 1;
-  game.hintsUsed = pose.hint ? 1 : 0;
-  game.timeLeft = pose.time;
-  const now = performance.now();
-  game.scene.differences.forEach((d, i) => {
-    if (i < pose.found) { d.found = true; d.foundAt = now - 400; }
-  });
-  if (pose.hint) {
-    const open = game.scene.differences.find((d) => !d.found);
-    game.hint = { x: open.x, y: open.y, until: now + 2000 };
-    game.hintsLeft = 1;
-  }
-  game.state = pose.won ? 'won' : 'playing';
-  game.message = pose.won ? '' : `${remaining()} differences remain — keep hunting!`;
-  game.messageUntil = now + 60000;
-}
-
-loadLevel(0, false);
-if (shot) stageShot();
+game.scene = buildLevel(0);
+game.secondsLeft = game.scene.level.seconds;
+announce('Twin Lanterns, a spot the difference game. Press Start the hunt.');
 requestAnimationFrame(frame);
+
+// A small handle for automated checks and curious consoles.
+window.twinLanterns = { game, startRun, startLevel, markAt, useHint, LEVELS };
